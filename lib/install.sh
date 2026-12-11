@@ -403,28 +403,150 @@ localvllm_python_can_create_venv() {
   "$1" -c 'import venv, ensurepip' >/dev/null 2>&1
 }
 
+# --- Python for plain vLLM ---------------------------------------------------
+# Each vLLM release states which Python it runs on (Requires-Python on PyPI).
+# pip silently installs an older vLLM on a Python outside that range, so the
+# interpreter is chosen to match the vLLM release being installed.
+
+# vllm_python_spec [VERSION]: prints Requires-Python for a vLLM release, e.g.
+# "<3.15,>=3.11". When PyPI cannot be asked (offline, or a version it does not
+# list), prints ">=$LOCALVLLM_MIN_PYTHON" instead.
+vllm_python_spec() {
+  local version="${1:-latest}" url json spec=""
+
+  # A local label such as +rocm723 is not part of the PyPI release.
+  version="${version%%+*}"
+  if [ "$version" = latest ]; then
+    url=https://pypi.org/pypi/vllm/json
+  else
+    url="https://pypi.org/pypi/vllm/$version/json"
+  fi
+  if json="$(curl --connect-timeout 10 --max-time 30 -fsSL "$url" 2>/dev/null)"; then
+    spec="$(jq -er '.info.requires_python // empty' <<<"$json" 2>/dev/null)" || spec=""
+  fi
+  printf '%s\n' "${spec:->=${LOCALVLLM_MIN_PYTHON:-3.11}}"
+}
+
+# python_version_satisfies VERSION SPEC: evaluates the clauses Requires-Python
+# uses (>=, >, <=, <, ==, !=, with an optional trailing .*).
+python_version_satisfies() {
+  awk -v have="$1" -v spec="$2" '
+    function cmp(a, b, n,   x, y, i) {
+      split(a, x, "."); split(b, y, ".")
+      for (i = 1; i <= n; i++) {
+        if ((x[i] + 0) > (y[i] + 0)) return 1
+        if ((x[i] + 0) < (y[i] + 0)) return -1
+      }
+      return 0
+    }
+    BEGIN {
+      count = split(spec, clauses, ",")
+      for (c = 1; c <= count; c++) {
+        clause = clauses[c]
+        gsub(/[[:space:]]/, "", clause)
+        if (!match(clause, /^(>=|<=|==|!=|>|<)/)) continue
+        op = substr(clause, 1, RLENGTH)
+        want = substr(clause, RLENGTH + 1)
+        n = sub(/\.\*$/, "", want) ? split(want, parts, ".") : 3
+        r = cmp(have, want, n)
+        if ((op == ">=" && r < 0) || (op == ">" && r <= 0) ||
+            (op == "<=" && r > 0) || (op == "<" && r >= 0) ||
+            (op == "==" && r != 0) || (op == "!=" && r == 0)) exit 1
+      }
+      exit 0
+    }'
+}
+
+# localvllm_vllm_python_minors SPEC: the Python releases to use for a vLLM
+# with this Requires-Python, best first. 3.12, 3.13 and 3.11 are preferred (the
+# best covered by wheels). Once a vLLM release supports none of them, the
+# lowest newer Python it accepts is used.
+localvllm_vllm_python_minors() {
+  local spec="$1" minor found=""
+
+  if [ "${VLLM_TARGET_DEVICE:-}" = rocm ]; then
+    python_version_satisfies 3.12.99 "$spec" && echo 3.12
+    return 0
+  fi
+  for minor in 3.12 3.13 3.11; do
+    python_version_satisfies "$minor.99" "$spec" || continue
+    echo "$minor"
+    found=1
+  done
+  [ -n "$found" ] && return 0
+  for minor in 3.14 3.15 3.16 3.17 3.18; do
+    python_version_satisfies "$minor.99" "$spec" || continue
+    echo "$minor"
+    return 0
+  done
+}
+
+# localvllm_python_ok BACKEND PYTHON [SPEC]: can this interpreter run the
+# backend? SPEC is the vLLM Requires-Python and is only used for plain vLLM.
+localvllm_python_ok() {
+  local backend="$1" python="$2" spec="${3:-}" version
+
+  if [ "$backend" = omni ]; then
+    localvllm_omni_python_ok "$python"
+    return
+  fi
+  version="$(python_version "$python")" || return 1
+  if [ "${VLLM_TARGET_DEVICE:-}" = rocm ] && [[ ! "$version" =~ ^3\.12(\.|$) ]]; then
+    return 1
+  fi
+  python_version_satisfies "$version" "${spec:-$(vllm_python_spec "${VLLM_VERSION:-latest}")}"
+}
+
+# localvllm_find_compatible_python BACKEND: prints an interpreter that can run
+# the backend, downloading an isolated one into the install dir when needed.
 localvllm_find_compatible_python() {
   local candidate uv_bin installer uv_version uv_sha256 python_path backend="${1:-omni}"
+  local spec="" minor wanted
+  local -a minors=(3.12 3.13 3.11) candidates=()
+
+  if [ "$backend" = vllm ]; then
+    spec="$(vllm_python_spec "${VLLM_VERSION:-latest}")"
+    mapfile -t minors < <(localvllm_vllm_python_minors "$spec")
+    if [ "${#minors[@]}" -eq 0 ]; then
+      echo "Error: no usable Python for vLLM ${VLLM_VERSION:-latest} (it needs Python $spec; ROCm wheels require Python 3.12)." >&2
+      return 1
+    fi
+  fi
+  wanted="${minors[0]}"
+
   # Honor a deliberately configured interpreter. Plain vLLM may support a
-  # newer Python than Omni; let pip validate a specific plain vLLM version.
+  # newer Python than Omni.
   if [ "${LOCALVLLM_PYTHON:-python3}" != python3 ]; then
     if localvllm_python_can_create_venv "$LOCALVLLM_PYTHON" &&
       { [ "${VLLM_TARGET_DEVICE:-}" != rocm ] || localvllm_omni_python_ok "$LOCALVLLM_PYTHON"; } &&
-      { { [ "$backend" = vllm ] && python_meets_minimum "$LOCALVLLM_PYTHON" "${LOCALVLLM_MIN_PYTHON:-3.10}"; } ||
-        { [ "$backend" = omni ] && localvllm_omni_python_ok "$LOCALVLLM_PYTHON"; }; }; then
+      localvllm_python_ok "$backend" "$LOCALVLLM_PYTHON" "$spec"; then
       command -v "$LOCALVLLM_PYTHON" || printf '%s\n' "$LOCALVLLM_PYTHON"
       return 0
     fi
-    echo "Error: configured Python ($LOCALVLLM_PYTHON) is unusable or incompatible with $backend." >&2
-    echo "Use Python 3.11–3.13 with venv and ensurepip for Omni; ROCm wheels require Python 3.12." >&2
-    return 1
-  fi
-  for candidate in python3.12 python3.13 python3.11 python3; do
-    if command -v "$candidate" >/dev/null 2>&1 && localvllm_omni_python_ok "$candidate" &&
-      localvllm_python_can_create_venv "$candidate"; then
-      command -v "$candidate"
-      return 0
+    # A working interpreter that is only the wrong version for this vLLM is
+    # replaced; anything else is a configuration error to fix.
+    if [ "$backend" = vllm ] && [ "${VLLM_TARGET_DEVICE:-}" != rocm ] &&
+      localvllm_python_can_create_venv "$LOCALVLLM_PYTHON"; then
+      echo "Warning: $LOCALVLLM_PYTHON is Python $(python_version "$LOCALVLLM_PYTHON"), but this vLLM needs $spec; using a compatible Python instead." >&2
+    else
+      echo "Error: configured Python ($LOCALVLLM_PYTHON) is unusable or incompatible with $backend." >&2
+      echo "Use Python 3.11–3.13 with venv and ensurepip for Omni; ROCm wheels require Python 3.12." >&2
+      return 1
     fi
+  fi
+
+  for minor in "${minors[@]}"; do
+    candidates+=("python$minor")
+  done
+  candidates+=(python3)
+  for candidate in "${candidates[@]}"; do
+    command -v "$candidate" >/dev/null 2>&1 || continue
+    minor="$(python_version "$candidate")" || continue
+    [[ " ${minors[*]} " == *" ${minor%.*} "* ]] || continue
+    localvllm_python_ok "$backend" "$candidate" "$spec" || continue
+    localvllm_python_can_create_venv "$candidate" || continue
+    command -v "$candidate"
+    return 0
   done
   # Reuse a managed interpreter first. Everything stays inside the install dir.
   uv_bin="$AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-tools/uv"
@@ -432,14 +554,14 @@ localvllm_find_compatible_python() {
     if command -v uv >/dev/null 2>&1; then
       uv_bin="$(command -v uv)"
     else
-      echo "Python 3.11–3.13 was not found. Downloading uv and an isolated Python 3.12..." >&2
+      echo "No suitable Python was found. Downloading uv and an isolated Python $wanted..." >&2
       mkdir -p "$AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-tools" || return 1
       installer="$(mktemp)" || return 1
       uv_version="${LOCALVLLM_UV_VERSION:-0.13.7}"
       uv_sha256="${LOCALVLLM_UV_INSTALL_SHA256:-d263ee68314cf5bea36b08e6bd9e2c4563240d7adb73756cf33af5c199b92db4}"
       if ! curl -fsSL "https://astral.sh/uv/${uv_version}/install.sh" -o "$installer"; then
         rm -f "$installer"
-        echo "Error: could not download the pinned uv installer. Install Python 3.12 and retry." >&2
+        echo "Error: could not download the pinned uv installer. Install Python $wanted and retry." >&2
         return 1
       fi
       if [ "$(sha256sum "$installer" | awk '{print $1}')" != "$uv_sha256" ]; then
@@ -449,19 +571,19 @@ localvllm_find_compatible_python() {
       fi
       if ! UV_UNMANAGED_INSTALL="$AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-tools" sh "$installer" >&2; then
         rm -f "$installer"
-        echo "Error: could not install uv. Install Python 3.12 and retry." >&2
+        echo "Error: could not install uv. Install Python $wanted and retry." >&2
         return 1
       fi
       rm -f "$installer"
     fi
   fi
-  echo "Preparing an isolated Python 3.12 in $AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-python..." >&2
-  if ! UV_PYTHON_INSTALL_DIR="$AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-python" "$uv_bin" python install 3.12 --no-bin >&2; then
-    echo "Error: could not download Python 3.12. Install it using your system package manager and retry." >&2
+  echo "Preparing an isolated Python $wanted in $AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-python..." >&2
+  if ! UV_PYTHON_INSTALL_DIR="$AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-python" "$uv_bin" python install "$wanted" --no-bin >&2; then
+    echo "Error: could not download Python $wanted. Install it using your system package manager and retry." >&2
     return 1
   fi
-  python_path="$(UV_PYTHON_INSTALL_DIR="$AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-python" "$uv_bin" python find 3.12 --managed-python)" || return 1
-  localvllm_omni_python_ok "$python_path" || return 1
+  python_path="$(UV_PYTHON_INSTALL_DIR="$AI_DIR/${LOCALVLLM_VENV_SUBDIR:-venv}/.localvllm-python" "$uv_bin" python find "$wanted" --managed-python)" || return 1
+  localvllm_python_ok "$backend" "$python_path" "$spec" || return 1
   printf '%s\n' "$python_path"
 }
 

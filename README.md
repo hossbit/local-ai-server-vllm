@@ -195,8 +195,9 @@ Sources: [vLLM documentation](https://docs.vllm.ai/),
 
 ## Requirements
 
-- Linux x86-64 or ARM64 and enough disk space. New environments use Python
-  3.11–3.13; the installer can provide an isolated Python 3.12 if needed.
+- Linux x86-64 or ARM64 and enough disk space. You do not need to pick a Python:
+  install and update use one the vLLM release supports (3.12 today), download an
+  isolated copy if needed, and rebuild an environment whose Python is too old.
 - An NVIDIA GPU with a working driver and enough VRAM for your chosen model is
   recommended. ROCm needs compatible wheels; CPU support is experimental.
   Fedora/RHEL and ARM64 availability depends on upstream packages and drivers.

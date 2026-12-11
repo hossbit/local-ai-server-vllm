@@ -783,23 +783,6 @@ python_version() {
   "$python" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null
 }
 
-python_meets_minimum() {
-  local python="$1"
-  local minimum="$2"
-  local have
-
-  have="$(python_version "$python")" || return 1
-  awk -v have="$have" -v minimum="$minimum" 'BEGIN {
-    split(have, h, ".")
-    split(minimum, m, ".")
-    for (i = 1; i <= 3; i++) {
-      if ((h[i] + 0) > (m[i] + 0)) exit 0
-      if ((h[i] + 0) < (m[i] + 0)) exit 1
-    }
-    exit 0
-  }'
-}
-
 localvllm_detect_format() {
   local spec="$1"
 

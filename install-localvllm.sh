@@ -266,7 +266,7 @@ install_backend_packages() {
 
 install_backend() {
   local name="$1"
-  local pip_log was_running=0 target_venv old_venv=""
+  local pip_log was_running=0 target_venv old_venv="" venv_python
   local install_status=0
 
   log "Installing backend: $name ($(localvllm_backend_label "$name"))"
@@ -283,9 +283,13 @@ install_backend() {
   fi
 
   if [ -x "$VENV_DIR/bin/python" ]; then
-    if [ "$name" = omni ] && ! localvllm_omni_python_ok "$VENV_DIR/bin/python"; then
-      log "The existing Omni environment uses an incompatible Python; preparing a replacement"
-      LOCALVLLM_PYTHON="$(localvllm_find_compatible_python "$name")" || {
+    if ! localvllm_python_ok "$name" "$VENV_DIR/bin/python"; then
+      log "The existing $name environment uses an incompatible Python; preparing a replacement"
+      vllm_install_space_required "$VENV_DIR" || {
+        if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
+        return 1
+      }
+      venv_python="$(localvllm_find_compatible_python "$name")" || {
         if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
         return 1
       }
@@ -293,7 +297,7 @@ install_backend() {
         if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
         return 1
       }
-      vllm_venv_create "$target_venv" "$LOCALVLLM_PYTHON" || {
+      vllm_venv_create "$target_venv" "$venv_python" || {
         rm -rf "$target_venv"
         if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
         return 1
@@ -311,7 +315,7 @@ install_backend() {
       if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
       return 1
     }
-    LOCALVLLM_PYTHON="$(localvllm_find_compatible_python "$name")" || {
+    venv_python="$(localvllm_find_compatible_python "$name")" || {
       if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
       return 1
     }
@@ -319,7 +323,7 @@ install_backend() {
       if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
       return 1
     }
-    vllm_venv_create "$target_venv" "$LOCALVLLM_PYTHON" || {
+    vllm_venv_create "$target_venv" "$venv_python" || {
       rm -rf "$target_venv"
       if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
       return 1
@@ -329,11 +333,11 @@ install_backend() {
       if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
       return 1
     }
-    LOCALVLLM_PYTHON="$(localvllm_find_compatible_python "$name")" || {
+    venv_python="$(localvllm_find_compatible_python "$name")" || {
       if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi
       return 1
     }
-    vllm_venv_create "$VENV_DIR" "$LOCALVLLM_PYTHON" || {
+    vllm_venv_create "$VENV_DIR" "$venv_python" || {
       rm -rf "$VENV_DIR"
       echo "Error: could not create the $name virtual environment." >&2
       if [ "$was_running" -eq 1 ]; then localvllm_start_service || true; fi

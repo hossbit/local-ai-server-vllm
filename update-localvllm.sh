@@ -344,6 +344,8 @@ package_need_for_backend() {
     if target_vllm="$(target_version VLLM_VERSION vllm)"; then
       if [ -n "$target_vllm" ] && ! versions_match "$target_vllm" "$installed_vllm"; then
         need=vllm
+      elif ! localvllm_python_ok vllm "$VENV_DIR/bin/python" "$(vllm_python_spec "$target_vllm")"; then
+        need=vllm
       fi
     else
       warn "could not check PyPI for the latest vLLM version; keeping the installed version"
@@ -384,9 +386,11 @@ update_backend_package() {
   mkdir -p "$(dirname "$pip_log")"
   : >> "$pip_log"
 
-  if [ "$backend" = omni ] && ! localvllm_omni_python_ok "$VENV_DIR/bin/python"; then
+  if ! localvllm_python_ok "$backend" "$VENV_DIR/bin/python"; then
     local compatible_python
-    compatible_python="$(localvllm_find_compatible_python)" || return 1
+    log "The $backend environment's Python cannot run the new release; building it again with a compatible Python"
+    echo "Packages added to it by hand are not carried over."
+    compatible_python="$(localvllm_find_compatible_python "$backend")" || return 1
     stage_venv="$(mktemp -d "${VENV_DIR}.update.XXXXXX")" || return 1
     if ! vllm_venv_create "$stage_venv" "$compatible_python"; then
       rm -rf "$stage_venv"
@@ -546,6 +550,9 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
         "$(target_version VLLM_OMNI_VERSION omni 2>/dev/null || printf 'unknown (PyPI unreachable)')"
     fi
     if [ "${NEED[$BACKEND]}" != "none" ]; then
+      if ! localvllm_python_ok "$BACKEND" "$VENV_DIR/bin/python"; then
+        echo "  Python $(python_version "$VENV_DIR/bin/python") cannot run it; a compatible one will be set up"
+      fi
       echo "  -> update available (${NEED[$BACKEND]})"
       CHECK_UPDATES=1
     fi
@@ -571,13 +578,21 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 # Check before stopping anything so an out-of-space update does not cause
-# avoidable downtime. A fresh venv for an incompatible Omni Python is small;
-# the large staged copy is the case that matters here.
+# avoidable downtime. An environment rebuilt for a newer Python is installed in
+# full beside the old one, so it needs the space of a new installation.
 if [ "$SCRIPTS_ONLY" -eq 0 ]; then
   for BACKEND in "${UPDATE_BACKENDS[@]}"; do
     [ "${NEED[$BACKEND]:-none}" = "none" ] && continue
     localvllm_use_backend "$BACKEND" || continue
-    if [ "$BACKEND" = "omni" ] && ! localvllm_omni_python_ok "$VENV_DIR/bin/python"; then
+    if ! localvllm_python_ok "$BACKEND" "$VENV_DIR/bin/python"; then
+      if ! vllm_install_space_required "$VENV_DIR" 2>/dev/null &&
+        vllm_venv_has_previous "$VENV_DIR"; then
+        log "Removing the older $BACKEND rollback environment to free disk space"
+        rm -rf "$(vllm_venv_previous_dir "$VENV_DIR")"
+      fi
+      if ! vllm_install_space_required "$VENV_DIR"; then
+        fail "not enough free disk space for the $BACKEND update; running services were left unchanged"
+      fi
       continue
     fi
     if ! vllm_venv_update_space_required "$VENV_DIR" 2>/dev/null &&
