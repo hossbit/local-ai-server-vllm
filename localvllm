@@ -105,6 +105,25 @@ else
   localvllm_use_backend "$LOCALVLLM_DEFAULT_BACKEND" || exit 1
 fi
 
+# -h/--help (or a lone "help") shows a command's usage before anything is
+# locked, started or stopped, so `localvllm stop --help` can never act.
+case "$COMMAND" in
+  help|-h|--help) ;;
+  *)
+    if command_wants_help "$@"; then
+      if command_usage "$COMMAND"; then
+        exit 0
+      fi
+      # Commands that print their own usage get the flag form.
+      case "$COMMAND" in
+        logs|metrics|ui|suggest|key|backend|config|update)
+          if [ "${1:-}" = help ]; then set -- --help; fi
+          ;;
+      esac
+    fi
+    ;;
+esac
+
 case "$COMMAND" in
   mode|pull|add|remove|start|stop|restart|reload|autostart|use|switch|load|unload|key|backend|update|rollback|uninstall)
     localvllm_acquire_global_lock
@@ -188,7 +207,10 @@ case "$COMMAND" in
     ;;
   *)
     echo "Unknown command: $COMMAND" >&2
-    usage >&2
+    if hint="$(suggest_command "$COMMAND")"; then
+      echo "Did you mean: localvllm $hint?" >&2
+    fi
+    echo "Run 'localvllm help' to see the commands." >&2
     exit 2
     ;;
 esac

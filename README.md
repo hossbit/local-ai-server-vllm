@@ -233,7 +233,9 @@ Most users only need these:
 
 `localvllm help` shows the common commands and `localvllm help --all` shows every
 one. Older names (`check`, `config check`, `metrics`, `pull`, `rollback`, `setup`,
-`switch`) still work.
+`switch`) still work. `localvllm COMMAND --help` (or `localvllm help COMMAND`)
+shows one command's options and never runs it; a mistyped command suggests the
+closest one.
 
 The default backend is `vllm`. Use `localvllm --backend omni` to target Omni.
 

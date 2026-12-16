@@ -176,8 +176,262 @@ For ARM64, ROCm and Fedora/RHEL, consult the platform guide before selecting whe
 https://github.com/hossbit/comai-linux-assistant-wiki/blob/main/Local-vLLM.md#platform-notes
 EOF
       ;;
-    *) echo "Unknown help topic: $topic. Choose models, modes, keys, logs, or troubleshoot." >&2; return 2 ;;
+    add|use|switch|pull|remove|update|start|stop|restart|reload|status|autostart|doctor|check|load|unload|mode|version|rollback|uninstall|menu|setup|help)
+      command_usage "$topic"
+      ;;
+    *)
+      echo "Error: unknown help topic: $topic" >&2
+      echo "Topics: paths, models, modes, keys, logs, metrics, troubleshoot; or a command name." >&2
+      return 2
+      ;;
   esac
+}
+
+# Commands a user can type, for "did you mean" and `help COMMAND`.
+LOCALVLLM_COMMAND_NAMES="start stop restart reload status autostart doctor add remove models use load unload logs metrics ui suggest key backend update rollback version uninstall menu mode config help check pull setup switch"
+
+# command_usage NAME: print the usage of one command; status 1 when NAME has
+# no page of its own here (logs, metrics, ui, suggest, key, backend, config
+# and update print theirs).
+command_usage() {
+  case "$1" in
+    start)
+      cat <<'EOF'
+Usage: localvllm [--backend vllm|omni] start [BACKEND|all]
+
+Start the server and wait until its API answers. 'all' starts both backends.
+
+See also: localvllm status, localvllm autostart on
+EOF
+      ;;
+    stop)
+      cat <<'EOF'
+Usage: localvllm [--backend vllm|omni] stop [BACKEND|all]
+
+Stop the server and release the GPU memory. 'all' stops both backends.
+EOF
+      ;;
+    restart)
+      cat <<'EOF'
+Usage: localvllm [--backend vllm|omni] restart [BACKEND|all]
+
+Stop and start the server again. Use 'localvllm reload' after adding models.
+EOF
+      ;;
+    reload)
+      cat <<'EOF'
+Usage: localvllm [--backend vllm|omni] reload [BACKEND|all]
+
+Rescan models and settings, and restart a running service only when its
+launcher would change.
+EOF
+      ;;
+    status)
+      cat <<'EOF'
+Usage: localvllm status [--json] [--metrics [--watch|--raw]] [BACKEND|all]
+
+Show the service, process, model and API state.
+
+  --json      Print the state as JSON, for scripts
+  --metrics   Queue, cache and token statistics ('help metrics' explains them)
+EOF
+      ;;
+    autostart)
+      cat <<'EOF'
+Usage: localvllm autostart [on|off|status] [BACKEND|all]
+
+Start at boot and keep running after you log out. With no setting, show the
+current one.
+EOF
+      ;;
+    doctor)
+      cat <<'EOF'
+Usage: localvllm doctor [--json] [--chat] [--config] [BACKEND|all]
+
+Check Python, vLLM, the GPU, models, ports, keys and pip, and say what to fix.
+
+  --json     Print the findings as JSON
+  --chat     Also send a short chat request (may load a model)
+  --config   Only validate the settings; start nothing
+EOF
+      ;;
+    check)
+      cat <<'EOF'
+Usage: localvllm check [--chat] [BACKEND|all]
+
+Check that the service answers its API; --chat also asks for a short reply.
+('localvllm doctor' checks the whole install.)
+EOF
+      ;;
+    models)
+      cat <<'EOF'
+Usage: localvllm models [--json|--paths] [BACKEND]
+
+List the models with their state, and show which one is selected.
+
+  --json    Print the list as JSON, for scripts
+  --paths   Show the model library and the shared download cache
+EOF
+      ;;
+    use|switch)
+      cat <<'EOF'
+Usage: localvllm use MODEL
+
+Select the model a direct-mode server serves. MODEL is a registered ID, a local
+folder, or a Hugging Face ORG/MODEL. In swap mode every request names its model.
+EOF
+      ;;
+    load)
+      cat <<'EOF'
+Usage: localvllm load [MODEL]
+
+Start or wake the server, optionally switching to MODEL first.
+EOF
+      ;;
+    unload)
+      cat <<'EOF'
+Usage: localvllm unload
+
+Put the model to sleep when sleep mode is on; otherwise stop the server.
+EOF
+      ;;
+    add)
+      cat <<'EOF'
+Usage: localvllm add ORG/MODEL [--revision REF]
+       localvllm add /path/to/model
+
+Download a model from Hugging Face, or register a complete local folder
+(config.json plus its weights) without copying it.
+EOF
+      ;;
+    pull)
+      cat <<'EOF'
+Usage: localvllm pull ORG/MODEL [--revision REF]
+
+Download a model from Hugging Face. (Older name of 'localvllm add ORG/MODEL'.)
+EOF
+      ;;
+    remove)
+      cat <<'EOF'
+Usage: localvllm remove MODEL
+
+Remove a model's registration while its server is stopped. The weights stay on
+disk.
+EOF
+      ;;
+    mode)
+      cat <<'EOF'
+Usage: localvllm mode [direct|swap]
+
+Show or change how this backend serves: direct (one model, native API) or swap
+(llama-swap routes each request by model name). Changing it may restart a
+running service.
+EOF
+      ;;
+    version)
+      cat <<'EOF'
+Usage: localvllm version [BACKEND|all]
+
+Show the Local vLLM, engine and llama-swap versions and the install location.
+EOF
+      ;;
+    rollback)
+      cat <<'EOF'
+Usage: localvllm rollback [BACKEND]
+
+Return to the environment the last update replaced ('localvllm update
+--rollback' does the same). Run it again to return to the newer one.
+EOF
+      ;;
+    uninstall)
+      cat <<'EOF'
+Usage: localvllm uninstall [--dir PATH] [--backend NAME|all] [--remove-models]
+                           [--remove-hf-cache] [--keep-venv] [--force]
+
+Remove the services and helper files of one backend, or of both (the default).
+
+  --dir PATH         Uninstall from PATH (same as LOCALVLLM_DIR=PATH)
+  --backend NAME     Remove only vllm, omni, or all
+  --remove-models    Also delete the selected backend's models
+  --remove-hf-cache  Also delete the shared Hugging Face cache
+  --keep-venv        Keep the Python environment
+  --force            Do not ask before deleting
+EOF
+      ;;
+    update)
+      cat <<'EOF'
+Usage: localvllm update [--check] [--no-start] [--all | --backend NAME|all]
+                        [--scripts-only] [--vllm-only]
+       localvllm update --rollback [BACKEND]
+
+Update the manager, the selected engine and the llama-swap router.
+
+  --check          Only report installed and latest versions; change nothing
+  --all            Update every installed backend
+  --backend NAME   Update vllm, omni, or all (default: the selected backend)
+  --no-start       Leave previously running services stopped
+  --scripts-only   Refresh helper scripts and settings; keep engine versions
+  --vllm-only      Upgrade engine packages only; keep manager and router
+  --rollback       Return to the environment the last update replaced
+EOF
+      ;;
+    menu|setup)
+      cat <<'EOF'
+Usage: localvllm menu
+
+Guided setup and model management. Leaves services stopped.
+EOF
+      ;;
+    help)
+      cat <<'EOF'
+Usage: localvllm help [--all|TOPIC|COMMAND]
+
+Topics: paths, models, modes, keys, logs, metrics, troubleshoot.
+EOF
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# command_wants_help ARGS...: -h/--help, or a lone "help", asks for usage.
+command_wants_help() {
+  case "${1:-}" in
+    -h|--help) return 0 ;;
+    help) [ "$#" -eq 1 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# suggest_command WORD: the command closest to a mistyped WORD (at most two
+# edits away); status 1 when nothing is close.
+suggest_command() {
+  local word="$1" candidate distance best="" best_distance=3
+
+  for candidate in $LOCALVLLM_COMMAND_NAMES; do
+    distance="$(awk -v a="$word" -v b="$candidate" 'BEGIN {
+      la = length(a); lb = length(b)
+      for (i = 0; i <= la; i++) d[i, 0] = i
+      for (j = 0; j <= lb; j++) d[0, j] = j
+      for (i = 1; i <= la; i++)
+        for (j = 1; j <= lb; j++) {
+          cost = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+          m = d[i - 1, j] + 1
+          if (d[i, j - 1] + 1 < m) m = d[i, j - 1] + 1
+          if (d[i - 1, j - 1] + cost < m) m = d[i - 1, j - 1] + cost
+          if (i > 1 && j > 1 && substr(a, i, 1) == substr(b, j - 1, 1) && substr(a, i - 1, 1) == substr(b, j, 1) && d[i - 2, j - 2] + 1 < m) m = d[i - 2, j - 2] + 1
+          d[i, j] = m
+        }
+      print d[la, lb]
+    }')"
+    if [ "$distance" -lt "$best_distance" ]; then
+      best="$candidate"
+      best_distance="$distance"
+    fi
+  done
+  [ -n "$best" ] || return 1
+  printf '%s\n' "$best"
 }
 
 fail() {
