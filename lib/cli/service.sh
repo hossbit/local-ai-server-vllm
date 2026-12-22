@@ -8,6 +8,11 @@
 localvllm_explain_start_failure() {
   local log="${LOG_FILE:-}" text estimate id override
 
+  # Set for the caller: why the start failed, and a fix that can be applied.
+  START_FAILURE_KNOWN=0
+  START_FIX_FILE=""
+  START_FIX_LEN=""
+
   [ -f "$log" ] || return 0
   text="$(tail -n 400 "$log" 2>/dev/null)" || return 0
   id="$(serve_env_value LOCALVLLM_ACTIVE_ID 2>/dev/null || true)"
@@ -23,6 +28,11 @@ localvllm_explain_start_failure() {
     # Round down to a multiple of 1024 (minimum 1024) for some headroom.
     estimate=$(( estimate / 1024 * 1024 ))
     [ "$estimate" -ge 1024 ] || estimate=1024
+    START_FAILURE_KNOWN=1
+    if [ "$id" != automatic ] && [ -n "$id" ]; then
+      START_FIX_FILE="$override"
+      START_FIX_LEN="$estimate"
+    fi
     cat >&2 <<EOF
 
 Cause: the model's context does not fit in the GPU memory left for the KV cache.
@@ -36,6 +46,7 @@ EOF
   fi
 
   if grep -qiE 'CUDA out of memory|OutOfMemoryError|No available memory for the cache blocks|insufficient GPU memory' <<<"$text"; then
+    START_FAILURE_KNOWN=1
     cat >&2 <<EOF
 
 Cause: the GPU ran out of memory while loading the model.
@@ -44,6 +55,26 @@ check for other processes using the GPU (nvidia-smi), or use a smaller or quanti
 For settings sized to this GPU, run: localvllm --backend $LOCALVLLM_BACKEND suggest
 EOF
   fi
+}
+
+# Offer to write the settings that the engine's own error says will fit.
+# Only on a terminal, and only once per command.
+localvllm_offer_start_fix() {
+  local answer tmp
+
+  [ -n "${START_FIX_LEN:-}" ] && [ "${START_FIX_TRIED:-0}" = 0 ] || return 1
+  [ -t 0 ] && [ -t 1 ] || return 1
+  printf '\nApply these settings and start again? [Y/n]: '
+  read -r answer || return 1
+  case "$answer" in ''|y|Y|yes) ;; *) return 1 ;; esac
+  START_FIX_TRIED=1
+  mkdir -p "$(dirname "$START_FIX_FILE")"
+  tmp="$(mktemp "$START_FIX_FILE.XXXXXX")" || return 1
+  if [ -f "$START_FIX_FILE" ]; then
+    sed -E '/^(MAX_MODEL_LEN|MAX_NUM_SEQS)=/d' "$START_FIX_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
+  fi
+  printf 'MAX_MODEL_LEN=%s\nMAX_NUM_SEQS=64\n' "$START_FIX_LEN" >> "$tmp"
+  chmod 600 "$tmp" && mv -f "$tmp" "$START_FIX_FILE"
 }
 
 service_cmd_one() {
@@ -72,6 +103,16 @@ service_cmd_one() {
       echo "Details: journalctl --user -u $LOCALVLLM_SERVICE_NAME -n 30 --no-pager" >&2
       echo "Server log: $LOG_FILE" >&2
       localvllm_explain_start_failure
+      # A setting that cannot work would otherwise be restarted every few
+      # seconds by systemd, loading the model onto the GPU each time.
+      if [ "${START_FAILURE_KNOWN:-0}" = 1 ]; then
+        systemctl --user stop "$SERVICE_UNIT" || true
+        echo "Stopped the service so it does not keep retrying." >&2
+        if localvllm_offer_start_fix; then
+          service_cmd_one start
+          return
+        fi
+      fi
       return 1
     fi
     echo "Local $LOCALVLLM_BACKEND_LABEL service $action completed."

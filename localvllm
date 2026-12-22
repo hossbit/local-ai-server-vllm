@@ -178,6 +178,12 @@ case "$COMMAND" in
   suggest)
     suggest_cmd "$@"
     ;;
+  chat) chat_cmd "$@" ;;
+  bench) bench_cmd "$@" ;;
+  disk) disk_cmd "$@" ;;
+  search) search_cmd "$@" ;;
+  fit) fit_cmd "$@" ;;
+  completion) completion_cmd "$@" ;;
   key)
     key_cmd "$@"
     ;;

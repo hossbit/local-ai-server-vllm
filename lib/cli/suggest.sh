@@ -116,6 +116,10 @@ suggest_for_model() {
       } else if (headroom > 6) {
         ctx = 8192
         seqs = 128
+      } else if (headroom <= 3) {
+        # Cards around 4 GB: 4096 does not fit once the engine has loaded.
+        ctx = 3072
+        seqs = 64
       } else {
         ctx = 4096
         seqs = 64

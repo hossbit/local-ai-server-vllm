@@ -576,3 +576,271 @@ ui_cmd() {
     fi
   fi
 }
+
+# Turns a stream of chat deltas into printable text. Reasoning models put
+# <think>...</think> before the answer; only the answer is kept.
+chat_filter() {
+  local show_thinking="$1"
+  jq --unbuffered -Rnj --argjson show "$show_thinking" '
+    def answer:
+      if $show == 1 then . else
+        gsub("<think>[\\s\\S]*?</think>\\s*"; "")
+        | sub("<think>[\\s\\S]*$"; "")
+        | sub("<(t(h(i(n(k)?)?)?)?)?$"; "")
+      end;
+    foreach (inputs | ltrimstr("data: ") | fromjson?
+             | .choices[0].delta.content // empty) as $delta
+      ({text: "", sent: 0, out: ""};
+       .text += $delta
+       | (.text | answer) as $seen
+       | .out = $seen[.sent:]
+       | .sent = ($seen | length);
+       .out)'
+}
+
+# Terminal chat with the running server. It never starts or reconfigures it.
+chat_cmd() (
+  local model="" message="" one_shot=0 show_thinking=0 reply history='[]' payload tmp base listed
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --think) show_thinking=1; shift ;;
+      -m|--message) [ "$#" -ge 2 ] || fail "missing value for $1"; message="$2"; one_shot=1; shift 2 ;;
+      -*) fail 'usage: localvllm chat [MODEL] [-m TEXT] [--think]' ;;
+      *) [ -z "$model" ] || fail 'usage: localvllm chat [MODEL] [-m TEXT] [--think]'; model="$1"; shift ;;
+    esac
+  done
+  require_api_tools
+  service_is_active || fail "the server is not running; start it: localvllm --backend $LOCALVLLM_BACKEND start"
+  base="$(api_base_url)"
+  listed="$(api_models)" || fail 'the API did not answer; it may still be loading (localvllm status)'
+  if [ -z "$model" ]; then
+    if [ "$(localvllm_serving_mode)" = swap ]; then
+      model="$(cat "$ACTIVE_MODEL_FILE" 2>/dev/null || true)"
+    fi
+    grep -qxF -- "$model" <<< "$listed" || model="$(head -n1 <<< "$listed")"
+  fi
+  [ -n "$model" ] || fail 'the server lists no model'
+  grep -qxF -- "$model" <<< "$listed" || fail "the server does not serve '$model'; it serves: $(paste -sd' ' <<< "$listed")"
+
+  tmp="$(mktemp -d)" || exit 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  [ "$one_shot" = 1 ] || echo "Chatting with $model. /reset clears the conversation, /exit leaves."
+
+  while true; do
+    if [ "$one_shot" = 0 ]; then
+      printf '\nYou: '
+      IFS= read -r message || { echo; return 0; }
+      case "$message" in
+        '') continue ;;
+        /exit|/quit|/q) return 0 ;;
+        /reset) history='[]'; echo 'Conversation cleared.'; continue ;;
+      esac
+    fi
+    history="$(jq -c --arg text "$message" '. + [{role: "user", content: $text}]' <<< "$history")"
+    printf '%s' "$history" | jq -c --arg model "$model" '{model: $model, messages: ., stream: true}' > "$tmp/request.json"
+    api_auth_curl_args
+    : > "$tmp/stream"
+    if ! curl "${AUTH_CURL_ARGS[@]}" -N --connect-timeout 10 -fsS -H 'Content-Type: application/json' \
+      --data-binary "@$tmp/request.json" "$base/v1/chat/completions" |
+      tee "$tmp/stream" | chat_filter "$show_thinking"; then
+      echo 'Error: chat request failed. A long conversation may not fit (/reset). Check: localvllm logs --no-follow' >&2
+      [ "$one_shot" = 0 ] || return 1
+      history="$(jq -c '.[:-1]' <<< "$history")"
+      continue
+    fi
+    echo
+    reply="$(chat_filter 0 < "$tmp/stream")"
+    [ "$one_shot" = 0 ] || return 0
+    history="$(jq -c --arg text "$reply" '. + [{role: "assistant", content: $text}]' <<< "$history")"
+  done
+)
+
+disk_path_size() {
+  local size
+  [ -e "$1" ] || { printf -- '-\n'; return 0; }
+  size="$(du -sb -- "$1" 2>/dev/null | awk '{print $1; exit}')"
+  format_bytes_human "${size:-0}"
+}
+
+# Read-only report of where the disk space went.
+disk_cmd() {
+  local original="$LOCALVLLM_BACKEND" name id source model format path size probe
+  local cache="${LOCALVLLM_HF_HOME:-$AI_DIR/$LOCALVLLM_HF_CACHE_SUBDIR}"
+  [ "$#" = 0 ] || fail 'usage: localvllm disk'
+  while IFS= read -r name; do
+    localvllm_use_backend "$name" || continue
+    echo "$LOCALVLLM_BACKEND_LABEL ($name)"
+    printf '  %-34s %s\n' 'Engine environment' "$(disk_path_size "$VENV_DIR")"
+    [ ! -d "$VENV_DIR.previous" ] || printf '  %-34s %s\n' 'Previous environment (rollback)' "$(disk_path_size "$VENV_DIR.previous")"
+    while IFS=$'\t' read -r id source model format path; do
+      [ -n "$id" ] || continue
+      size='not downloaded'
+      [ ! -e "$path" ] || size="$(format_bytes_human "$(localvllm_model_size_bytes "$path")")"
+      printf '  %-34s %s\n' "$id" "$size"
+    done < <(localvllm_model_entries "$MODELS_DIR" "$OVERRIDES_DIR" 2>/dev/null)
+  done < <(localvllm_backend_list)
+  localvllm_use_backend "$original" >/dev/null 2>&1 || true
+  echo "Shared"
+  printf '  %-34s %s\n' 'Download cache' "$(disk_path_size "$cache")"
+  printf '  %-34s %s\n' 'Logs' "$(disk_path_size "$AI_DIR/${LOCALVLLM_LOGS_SUBDIR:-logs}")"
+  probe="$AI_DIR"
+  while [ ! -d "$probe" ] && [ "$probe" != / ]; do probe="$(dirname "$probe")"; done
+  printf '  %-34s %s\n' "Free on the install disk" "$(df -h --output=avail "$probe" 2>/dev/null | tail -n1 | tr -d ' ')"
+  echo "Model sizes count weight files; downloaded ones are also part of the cache."
+}
+
+bench_cmd() {
+  local model=""
+  if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then model="$1"; shift; fi
+  [ -n "$model" ] || model="$(cat "$ACTIVE_MODEL_FILE" 2>/dev/null || true)"
+  [ -n "$model" ] || fail 'usage: localvllm bench [MODEL] [--runs N] [--tokens N] [--type TYPE] [--json]'
+  benchmark_cmd "$model" "$@"
+}
+
+# --- search, fit check, weight deletion, completion --------------------------
+
+hf_cache_dir() {
+  printf '%s\n' "${LOCALVLLM_HF_HOME:-$AI_DIR/$LOCALVLLM_HF_CACHE_SUBDIR}"
+}
+
+# TSV rows of popular Hugging Face models matching a query: id, downloads, task,
+# gated. GGUF repositories are left out; vLLM support for them is experimental.
+model_search_rows() {
+  require_api_tools
+  curl --get --connect-timeout 10 --max-time 30 -fsS "${HF_ENDPOINT:-https://huggingface.co}/api/models" \
+    --data-urlencode "search=$1" -d sort=downloads -d direction=-1 -d limit=30 \
+    -d 'expand[]=downloads' -d 'expand[]=pipeline_tag' -d 'expand[]=gated' -d 'expand[]=tags' |
+    jq -r '[.[] | select((.tags // []) | index("gguf") | not)][:10][]
+      | [.id, (.downloads // 0), (.pipeline_tag // "-"), (if (.gated // false) == false then "" else "gated" end)] | @tsv'
+}
+
+model_search_print() {
+  awk -F'\t' '{printf "  %2d) %-55s %12s downloads  %s %s\n", NR, $1, $2, $3, $4}'
+}
+
+search_cmd() {
+  local rows
+  [ "$#" -ge 1 ] || fail 'usage: localvllm search WORDS'
+  rows="$(model_search_rows "$*")" || fail 'Hugging Face search failed; check your network'
+  [ -n "$rows" ] || { echo "No models found for: $*"; return 0; }
+  model_search_print <<< "$rows"
+  echo
+  echo 'Check one: localvllm fit ORG/MODEL    Download: localvllm add ORG/MODEL'
+}
+
+# Prints "WEIGHT_BYTES TOTAL_BYTES" for a repository without downloading it.
+model_remote_size() {
+  [ -x "$VENV_DIR/bin/python" ] || return 1
+  HF_HOME="$(hf_cache_dir)" HF_TOKEN="${LOCALVLLM_HF_TOKEN:-${HF_TOKEN:-}}" \
+    "$VENV_DIR/bin/python" - "$1" "${2:-main}" 2>/dev/null <<'PY'
+import sys
+from huggingface_hub import HfApi
+files = HfApi().model_info(sys.argv[1], revision=sys.argv[2], files_metadata=True, timeout=20).siblings
+sizes = {f.rfilename: f.size or 0 for f in files}
+def pick(suffix):
+    found = {n: s for n, s in sizes.items() if n.endswith(suffix)}
+    main = {n: s for n, s in found.items() if not n.rsplit('/', 1)[-1].startswith('consolidated')}
+    return sum((main or found).values())
+print(pick('.safetensors') or pick('.bin') or pick('.pt'), sum(sizes.values()))
+PY
+}
+
+# fit_report ORG/MODEL [REVISION]: status 0 fits or unknown GPU, 3 does not fit
+# the GPU, 4 not enough disk, 1 size unavailable.
+fit_report() {
+  local model="$1" revision="${2:-main}" sizes weights total vram gpus probe free status=0
+  sizes="$(model_remote_size "$model" "$revision")" || return 1
+  read -r weights total <<< "$sizes"
+  [[ "$weights" =~ ^[0-9]+$ ]] && [ "$weights" -gt 0 ] || return 1
+  echo "Model:    $model"
+  echo "Weights:  $(format_bytes_gib "$weights") (whole download: $(format_bytes_gib "$total"))"
+  vram="$(gpu_vram_total_min_bytes)"; gpus="$(gpu_count)"
+  [ "$gpus" -ge 1 ] 2>/dev/null || gpus=1
+  if [ "${vram:-0}" -gt 0 ]; then
+    echo "GPU:      $(format_bytes_gib "$vram") x $gpus"
+    case "$(awk -v m="$weights" -v v="$vram" -v g="$gpus" 'BEGIN {
+      G = 1024 * 1024 * 1024; m /= G; t = v * g / G
+      print (m * 1.15 + 1.5 <= t) ? "fits" : (m * 1.05 + 0.8 <= t) ? "tight" : "big" }')" in
+      fits) echo 'Verdict:  should fit' ;;
+      tight) echo 'Verdict:  tight; expect to lower MAX_MODEL_LEN' ;;
+      big) echo 'Verdict:  too big for this GPU; look for a smaller or quantized (AWQ, GPTQ) version'; status=3 ;;
+    esac
+  else
+    echo 'Verdict:  GPU memory unknown; cannot judge'
+  fi
+  if ! localvllm_cached_model_path "$model" "$revision" >/dev/null 2>&1; then
+    probe="$(hf_cache_dir)"
+    while [ ! -d "$probe" ] && [ "$probe" != / ]; do probe="$(dirname "$probe")"; done
+    free="$(df -B1 --output=avail "$probe" 2>/dev/null | tail -n1 | tr -d ' ')"
+    if [[ "$free" =~ ^[0-9]+$ ]] && [ "$free" -lt "$total" ]; then
+      echo "Disk:     only $(format_bytes_gib "$free") free; not enough for this download"
+      status=4
+    fi
+  fi
+  return "$status"
+}
+
+fit_cmd() {
+  local status=0
+  if [ "$#" != 1 ] && { [ "$#" != 3 ] || [ "${2:-}" != --revision ]; }; then
+    fail 'usage: localvllm fit ORG/MODEL [--revision REF]'
+  fi
+  [[ "$1" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || fail 'use a Hugging Face ID such as ORG/MODEL'
+  fit_report "$1" "${3:-main}" || status=$?
+  [ "$status" != 1 ] || fail 'could not read the model size (network, access, or no engine installed)'
+  return "$status"
+}
+
+# Asked before a download. An unreadable size never blocks it.
+fit_gate() {
+  local status=0 answer
+  fit_report "$1" "$2" || status=$?
+  [ "$status" = 3 ] || [ "$status" = 4 ] || return 0
+  if [ -t 0 ] && [ -t 1 ]; then
+    printf 'Download anyway? [y/N]: '
+    read -r answer || return 1
+    case "$answer" in y|Y|yes) return 0 ;; *) echo 'Nothing was downloaded.'; return 1 ;; esac
+  fi
+  [ "$status" != 4 ]
+}
+
+# Registrations in any backend, other than $2, that use model $1.
+model_used_elsewhere() {
+  local spec="$1" skip="$2" original="$LOCALVLLM_BACKEND" name file other found=1
+  while IFS= read -r name; do
+    localvllm_use_backend "$name" || continue
+    for file in "$OVERRIDES_DIR"/*.conf; do
+      [ -f "$file" ] && [ "$file" != "$skip" ] || continue
+      IFS=$'\037' read -r _ other _ <<< "$(localvllm_override_meta "$file")"
+      [ "$other" != "$spec" ] || found=0
+    done
+  done < <(localvllm_backend_list)
+  localvllm_use_backend "$original" >/dev/null 2>&1 || true
+  return "$found"
+}
+
+completion_cmd() {
+  [ "$#" = 0 ] || [ "$*" = bash ] || fail 'usage: localvllm completion [bash]'
+  cat <<EOF
+# Tab completion for localvllm (bash).
+_localvllm() {
+  local cur prev words
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  case "\$prev" in
+    --backend|-b) words='vllm omni' ;;
+    use|remove|chat|bench|load|suggest)
+      words="\$(localvllm models --json 2>/dev/null | jq -r '.models[].id' 2>/dev/null)" ;;
+    start|stop|restart|reload|status|doctor|logs|version) words='vllm omni all' ;;
+    mode) words='direct swap' ;;
+    autostart) words='on off status' ;;
+    key) words='create list revoke rotate help' ;;
+    backend) words='list install default' ;;
+    add) compopt -o default; COMPREPLY=(); return ;;
+    *) words='$LOCALVLLM_COMMAND_NAMES' ;;
+  esac
+  mapfile -t COMPREPLY < <(compgen -W "\$words" -- "\$cur")
+}
+complete -F _localvllm localvllm
+EOF
+}

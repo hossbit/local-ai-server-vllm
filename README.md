@@ -84,6 +84,24 @@ localvllm
 `localvllm` shows commands. For a guided first setup, run **`localvllm menu`**,
 which offers the setup while nothing is configured. It is optional.
 
+The menu lists your models (pick a number to run one), with quick keys for
+download, start, stop and chat, and four submenus: **Models**, **Server**,
+**Chat and API** (including API keys) and **Health and updates**.
+
+### Find, check and try a model
+
+```bash
+localvllm search qwen3                # Popular models on Hugging Face
+localvllm fit Qwen/Qwen3-0.6B         # Will it suit this GPU and disk?
+localvllm add Qwen/Qwen3-0.6B
+localvllm use Qwen/Qwen3-0.6B
+localvllm start
+localvllm chat                        # /reset clears, /exit leaves
+```
+
+The fit check is an estimate from file sizes, and `add` runs it before
+downloading. `chat` hides a model's `<think>` reasoning unless you pass `--think`.
+
 ### Choose your path
 
 ```mermaid
@@ -213,10 +231,17 @@ Most users only need these:
 | --- | --- |
 | `localvllm` | Show available commands. |
 | `localvllm menu` | Guided first setup, then interactive management. |
+| `localvllm search WORDS` | Find models on Hugging Face. |
+| `localvllm fit ORG/MODEL` | Check GPU memory and disk before downloading. |
+| `localvllm remove MODEL --delete-files` | Remove a downloaded model and free its disk space. |
+| `localvllm completion` | Print the bash Tab-completion script. |
 | `localvllm add ORG/MODEL` | Download a model without switching the server. |
 | `localvllm add /path/to/model` | Register a complete existing model folder. |
 | `localvllm use MODEL` | Select the model to serve in direct mode. |
 | `localvllm models` | List models. |
+| `localvllm chat` | Chat with the running model in the terminal (`-m TEXT` asks once). |
+| `localvllm bench` | Measure the speed of the running model. |
+| `localvllm disk` | Show space used by engines, models, cache and logs. |
 | `localvllm mode` | Show direct or automatic serving mode. |
 | `localvllm start` | Start the server. |
 | `localvllm stop` | Stop the server. |
@@ -281,7 +306,8 @@ Bash. They can set shell variables and arrays such as `EXTRA_ARGS`, so only
 install or edit files you trust and keep them owned by your user.
 
 GPU memory is left to vLLM by default. If a model does not fit, `localvllm start`
-prints the settings to change. See [GPU memory](https://github.com/hossbit/comai-linux-assistant-wiki/blob/main/Local-vLLM-Advanced.md#gpu-memory).
+stops the service, prints the settings to change and, in a terminal, offers to
+apply them and try again. See [GPU memory](https://github.com/hossbit/comai-linux-assistant-wiki/blob/main/Local-vLLM-Advanced.md#gpu-memory).
 
 For GGUF models, consider [Local AI Server](https://github.com/hossbit/local-ai-server),
 which uses llama.cpp. [GGUF details](https://github.com/hossbit/comai-linux-assistant-wiki/blob/main/Local-vLLM-Advanced.md#gguf-models).

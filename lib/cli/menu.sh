@@ -33,6 +33,7 @@ pull_cmd() {
     revision="$( (set +u; unset REVISION; . "$file"; printf '%s' "${REVISION:-main}") )"
   fi
   revision="${revision:-main}"
+  fit_gate "$model" "$revision" || return 1
   download_guidance
   echo "Downloading $model ($revision) for $LOCALVLLM_BACKEND; existing cached files are reused."
   if ! snapshot="$(HF_HOME="${LOCALVLLM_HF_HOME:-$AI_DIR/$LOCALVLLM_HF_CACHE_SUBDIR}" HF_TOKEN="${LOCALVLLM_HF_TOKEN:-${HF_TOKEN:-}}" \
@@ -98,8 +99,228 @@ menu_start_model() {
   fi
 }
 
+# Prompt into MENU_REPLY; an empty answer cancels.
+menu_ask() {
+  MENU_REPLY=""
+  printf '%s' "$1"
+  read -r MENU_REPLY && [ -n "$MENU_REPLY" ]
+}
+
+menu_confirm() {
+  menu_ask "$1 [y/N]: " || return 1
+  case "$MENU_REPLY" in y|Y|yes) return 0 ;; *) return 1 ;; esac
+}
+
+# Run a command and keep its output on screen until Enter.
+menu_show() {
+  echo
+  menu_run "$@" || echo 'That did not work; see the message above.'
+  printf '\nPress Enter to continue. '
+  read -r _ || true
+}
+
+menu_open_ui() {
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    menu_run ui --open || echo 'Open the printed URL in your browser.'
+  else
+    menu_run ui
+  fi
+}
+
+menu_use_after_add() {
+  printf 'Use this model now? [Y/n]: '
+  read -r MENU_REPLY || return 0
+  case "$MENU_REPLY" in ''|y|Y|yes) menu_start_model "$1" || echo 'Could not start; see the error above.' ;; esac
+}
+
+menu_download() {
+  local id
+  menu_ask 'Hugging Face model ID (ORG/MODEL; empty cancels): ' || return 0
+  id="$MENU_REPLY"
+  if menu_ensure_engine && menu_run pull "$id"; then menu_use_after_add "$id"; fi
+}
+
+menu_add_folder() {
+  local value
+  echo 'Keep the complete model folder, including config.json or model_index.json and every required component.'
+  menu_ask 'Model folder path (empty cancels): ' || return 0
+  value="$MENU_REPLY"
+  if menu_run add "$value"; then menu_use_after_add "$(basename "$(realpath "$(expand_path "$value")")")"; fi
+}
+
+menu_example() {
+  local id=""
+  model_examples
+  menu_ask 'Download example number (empty cancels): ' || return 0
+  if [ "$LOCALVLLM_BACKEND" = omni ]; then
+    [ "$MENU_REPLY" != 1 ] || id=Qwen/Qwen2.5-Omni-3B
+  else
+    case "$MENU_REPLY" in 1) id=Qwen/Qwen3-4B ;; 2) id=Qwen/Qwen3-0.6B ;; esac
+  fi
+  if [ -n "$id" ] && menu_ensure_engine; then menu_run pull "$id" || echo 'Download failed; see the error above.'; fi
+}
+
+menu_search() {
+  local rows id
+  menu_ask 'Search Hugging Face for (empty cancels): ' || return 0
+  rows="$(model_search_rows "$MENU_REPLY")" || { echo 'Search failed; check your network.'; return 0; }
+  [ -n "$rows" ] || { echo 'No models found.'; return 0; }
+  model_search_print <<< "$rows"
+  menu_ask 'Download which number? (empty cancels): ' || return 0
+  [[ "$MENU_REPLY" =~ ^[0-9]{1,2}$ ]] || { echo 'Choose a listed number.'; return 0; }
+  id="$(awk -F'\t' -v n="$MENU_REPLY" 'NR == n + 0 {print $1}' <<< "$rows")"
+  [ -n "$id" ] || { echo 'Choose a listed number.'; return 0; }
+  if menu_ensure_engine && menu_run pull "$id"; then menu_use_after_add "$id"; fi
+}
+
+menu_models() {
+  while true; do
+    echo
+    echo "Models | $LOCALVLLM_BACKEND_LABEL"
+    echo '  Get      1) Search Hugging Face      2) Download by ID'
+    echo '           3) Download an example      4) Add an existing folder'
+    echo '  Check    5) Will it fit my GPU?      6) Suggest settings'
+    echo '           7) Benchmark speed          8) Advanced tuning files'
+    echo '  Manage   9) List models             10) Disk usage'
+    echo '          11) Remove, keep files      12) Remove and delete files'
+    menu_ask 'Choose (Enter goes back): ' || return 0
+    case "$MENU_REPLY" in
+      1) menu_search ;;
+      2) menu_download ;;
+      3) menu_example ;;
+      4) menu_add_folder ;;
+      5) if menu_ask 'Hugging Face ID (ORG/MODEL): '; then menu_show fit "$MENU_REPLY"; fi ;;
+      6) menu_show suggest ;;
+      7) menu_show bench ;;
+      8)
+        echo "Model tuning files: $OVERRIDES_DIR"
+        echo 'Omni: preserve the upstream model deployment recipe; set ENGINE_DEFAULTS=1 to keep its native tuning.'
+        echo 'Guide: https://github.com/hossbit/comai-linux-assistant-wiki/blob/main/Local-vLLM-Advanced.md' ;;
+      9) menu_show models ;;
+      10) menu_show disk ;;
+      11)
+        echo 'Remove registration and managed cache link only. Weight files and shared cache are preserved.'
+        menu_ask 'Model ID (empty cancels): ' || continue
+        local id="$MENU_REPLY"
+        if menu_confirm 'Remove this registration?'; then menu_run remove "$id" || echo 'Removal failed; see the guidance above.'; fi ;;
+      12)
+        menu_ask 'Model ID to delete (empty cancels): ' || continue
+        menu_show remove "$MENU_REPLY" --delete-files ;;
+      *) echo 'Choose a listed number.' ;;
+    esac
+  done
+}
+
+menu_server() {
+  local mode
+  while true; do
+    mode="$(localvllm_serving_mode)" || return 1
+    echo
+    echo "Server | $LOCALVLLM_BACKEND_LABEL | $mode"
+    echo '  1) Start                             2) Stop'
+    echo '  3) Restart                           4) Apply model changes (may restart)'
+    echo '  5) Direct or automatic switching     6) Choose vLLM or Omni'
+    echo '  7) Autostart at boot                 8) Sleep or unload the model'
+    menu_ask 'Choose (Enter goes back): ' || return 0
+    case "$MENU_REPLY" in
+      1) if menu_ensure_engine; then menu_run start || echo 'Choose or add a model, then retry.'; fi ;;
+      2) menu_run stop || echo 'Stop failed; see the error above.' ;;
+      3) menu_run restart || echo 'Restart failed; see the error above.' ;;
+      4) menu_run reload || echo 'Reload failed; see the error above.' ;;
+      5)
+        echo '1) Direct — clients connect straight to the engine (default)'
+        echo '2) Automatic — install/use llama-swap; models load when requested'
+        menu_ask 'Serving mode [1/2]: ' || continue
+        case "$MENU_REPLY" in
+          1) menu_run mode direct || echo 'Mode change failed; previous mode was retained.' ;;
+          2) if menu_ensure_engine; then menu_run mode swap || echo 'Mode change failed; previous mode was retained.'; fi ;;
+          *) echo 'Choose 1 or 2.' ;;
+        esac ;;
+      6)
+        echo '1) vLLM — text, vision input, embeddings and reranking'
+        echo '2) Omni — supported audio, image, video and multimodal generation'
+        menu_ask 'Engine [1/2]: ' || continue
+        case "$MENU_REPLY" in 1) localvllm_use_backend vllm ;; 2) localvllm_use_backend omni ;; *) echo 'Choose 1 or 2.' ;; esac ;;
+      7)
+        menu_run autostart status || true
+        menu_ask 'Autostart [on/off, Enter keeps]: ' || continue
+        case "$MENU_REPLY" in on|off) menu_run autostart "$MENU_REPLY" || echo 'Autostart change failed.' ;; *) echo 'Type on or off.' ;; esac ;;
+      8) menu_run unload || echo 'Unload failed; see the error above.' ;;
+      *) echo 'Choose a listed number.' ;;
+    esac
+  done
+}
+
+menu_keys() {
+  local action
+  while true; do
+    echo
+    echo "API keys | $LOCALVLLM_BACKEND_LABEL"
+    echo '  1) List      2) Create      3) Rotate      4) Revoke'
+    echo '  Changing a key may restart a running server.'
+    menu_ask 'Choose (Enter goes back): ' || return 0
+    case "$MENU_REPLY" in
+      1) menu_run key list || true ;;
+      2)
+        printf 'Key name [default]: '; read -r MENU_REPLY || return 0
+        menu_show key create "${MENU_REPLY:-default}" ;;
+      3|4)
+        action=rotate; [ "$MENU_REPLY" = 3 ] || action=revoke
+        menu_run key list || continue
+        menu_ask "Key ID to $action (empty cancels): " || continue
+        local key_id="$MENU_REPLY"
+        if menu_confirm "Really $action $key_id?"; then menu_show key "$action" "$key_id"; fi ;;
+      *) echo 'Choose a listed number.' ;;
+    esac
+  done
+}
+
+menu_api() {
+  while true; do
+    echo
+    echo "Chat and API | $LOCALVLLM_BACKEND_LABEL"
+    echo '  1) Chat in this terminal'
+    if [ "$(localvllm_serving_mode)" = swap ]; then echo '  2) Open model dashboard'; else echo '  2) Open API documentation'; fi
+    echo '  3) API and storage details           4) API keys'
+    menu_ask 'Choose (Enter goes back): ' || return 0
+    case "$MENU_REPLY" in
+      1) menu_run chat || echo 'Chat is unavailable; see the message above.' ;;
+      2) menu_open_ui ;;
+      3) menu_run models --paths || true; menu_show ui ;;
+      4) menu_keys ;;
+      *) echo 'Choose a listed number.' ;;
+    esac
+  done
+}
+
+menu_health() {
+  while true; do
+    echo
+    echo "Health and updates | $LOCALVLLM_BACKEND_LABEL"
+    echo '  1) Status                            2) Speed and queue metrics'
+    echo '  3) Recent logs                       4) Doctor (find problems)'
+    echo '  5) Versions                          6) Check for updates'
+    echo '  7) Update all installed components   8) Roll back the last update'
+    menu_ask 'Choose (Enter goes back): ' || return 0
+    case "$MENU_REPLY" in
+      1) menu_show status ;;
+      2) menu_show status --metrics ;;
+      3) menu_show logs --no-follow -n 40 ;;
+      4) menu_show doctor ;;
+      5) menu_show version ;;
+      6) menu_show update --check ;;
+      7)
+        if menu_confirm 'Update manager, engines and router? Running services may restart.'; then
+          "$SCRIPT_PATH" update --all || echo 'Update failed; see the error above.'
+        fi ;;
+      8) if menu_confirm "Return $LOCALVLLM_BACKEND to its previous environment?"; then menu_show update --rollback "$LOCALVLLM_BACKEND"; fi ;;
+      *) echo 'Choose a listed number.' ;;
+    esac
+  done
+}
+
 menu_loop() {
-  local choice id source model format path selected active state marker n value answer mode runtime live
+  local choice id source model format path active state marker n mode runtime live
   local -a ids=()
   while true; do
     ids=(); active="$(cat "$ACTIVE_MODEL_FILE" 2>/dev/null || true)"
@@ -122,90 +343,28 @@ menu_loop() {
       fi
       printf '  %s) %s [%s]\n'  "$n" "$id" "$marker"
     done < <(localvllm_model_entries "$MODELS_DIR" "$OVERRIDES_DIR")
-    [ "$n" -gt 0 ] || echo '  No models yet. Download one or add an existing folder.'
-    echo '  d) Download a Hugging Face model     a) Add an existing model folder'
-    echo '  e) Download an example model        x) Remove model registration'
-    echo '  r) Start server                     s) Stop server'
-    echo '  c) Apply registered models (may restart server)'
-    echo '  b) Choose vLLM or Omni              m) Direct or automatic switching'
-    echo '  i) API and storage details          t) Advanced model settings'
-    if [ "$mode" = swap ]; then echo '  w) Open model dashboard'; else echo '  w) Open API documentation'; fi
-    echo '  u) Update all installed components'
-    echo '  q) Quit' 
-    printf 'Choose a model number or an action: '
+    [ "$n" -gt 0 ] || echo '  No models yet. Press d to download one.'
+    echo
+    echo '  Quick:  d) Download   r) Start   s) Stop   c) Chat'
+    echo '  Menus:  m) Models     v) Server  a) Chat and API   h) Health and updates'
+    echo '  q) Quit'
+    printf 'Choose a model number or a letter: '
     read -r choice || return 0
     case "$choice" in
       q|Q) return 0 ;;
-      c|C) menu_run reload || echo 'Reload failed; see the error above.' ;;
-      e|E)
-        model_examples
-        printf 'Download example number (empty cancels): '; read -r value || return 0
-        id=""
-        if [ "$LOCALVLLM_BACKEND" = omni ]; then
-          [ "$value" != 1 ] || id=Qwen/Qwen2.5-Omni-3B
-        else
-          case "$value" in 1) id=Qwen/Qwen3-4B ;; 2) id=Qwen/Qwen3-0.6B ;; esac
-        fi
-        if [ -n "$id" ] && menu_ensure_engine; then menu_run pull "$id" || echo 'Download failed; see the error above.'; fi ;;
-      x|X)
-        echo 'Remove registration and managed cache link only. Weight files and shared cache are preserved.'
-        printf 'Model ID (empty cancels): '; read -r value || return 0
-        [ -n "$value" ] || continue
-        printf 'Remove this registration? [y/N]: '; read -r answer || return 0
-        case "$answer" in y|Y|yes) menu_run remove "$value" || echo 'Removal failed; see the guidance above.' ;; esac ;;
-      d|D)
-        printf 'Hugging Face model ID (ORG/MODEL; empty cancels): '
-        read -r value || return 0
-        [ -n "$value" ] || continue
-        if menu_ensure_engine && menu_run pull "$value"; then
-          printf 'Use this model now? [Y/n]: '; read -r answer || return 0
-          case "$answer" in ''|y|Y|yes) menu_start_model "$value" || echo 'Could not start; see the error above.' ;; esac
-        fi ;;
-      a|A)
-        echo 'Keep the complete model folder, including config.json or model_index.json and every required component.'
-        printf 'Model folder path (empty cancels): '; read -r value || return 0
-        [ -n "$value" ] || continue
-        if menu_run add "$value"; then
-          selected="$(basename "$(realpath "$(expand_path "$value")")")"
-          printf 'Use this model now? [Y/n]: '; read -r answer || return 0
-          case "$answer" in ''|y|Y|yes) menu_start_model "$selected" || echo 'Could not start; see the error above.' ;; esac
-        fi ;;
+      d|D) menu_download ;;
       r|R) if menu_ensure_engine; then menu_run start || echo 'Choose or add a model, then retry.'; fi ;;
       s|S) menu_run stop || echo 'Stop failed; see the error above.' ;;
-      u|U)
-        echo 'Checking the manager, installed engines and optional router. Affected services may restart.'
-        "$SCRIPT_PATH" update --all || echo 'Update failed; see the error above.' ;;
-      b|B)
-        echo '1) vLLM — text, vision input, embeddings and reranking'
-        echo '2) Omni — supported audio, image, video and multimodal generation'
-        printf 'Engine [1/2]: '; read -r value || return 0
-        case "$value" in 1) localvllm_use_backend vllm ;; 2) localvllm_use_backend omni ;; *) echo 'Choose 1 or 2.' ;; esac ;;
-      m|M)
-        echo '1) Direct — clients connect straight to the engine (default)'
-        echo '2) Automatic — install/use llama-swap; models load when requested'
-        printf 'Serving mode [1/2]: '; read -r value || return 0
-        case "$value" in
-          1) menu_run mode direct || echo 'Mode change failed; previous mode was retained.' ;;
-          2) if menu_ensure_engine; then menu_run mode swap || echo 'Mode change failed; previous mode was retained.'; fi ;;
-          *) echo 'Choose 1 or 2.' ;;
-        esac ;;
-      i|I) menu_run models --paths; menu_run ui ;;
-      w|W)
-        if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-          menu_run ui --open || echo 'Open the printed URL in your browser.'
-        else
-          menu_run ui
-        fi ;;
-      t|T)
-        echo "Model tuning files: $OVERRIDES_DIR"
-        echo "Select a model, then use localvllm --backend $LOCALVLLM_BACKEND suggest MODEL for advice."
-        echo 'Omni: preserve the upstream model deployment recipe; set ENGINE_DEFAULTS=1 to keep its native tuning.'
-        echo 'Guide: https://github.com/hossbit/comai-linux-assistant-wiki/blob/main/Local-vLLM-Advanced.md' ;;
+      c|C) menu_run chat || echo 'Chat is unavailable; see the message above.' ;;
+      m|M) menu_models ;;
+      v|V) menu_server ;;
+      a|A) menu_api ;;
+      h|H) menu_health ;;
       *)
         if [[ "$choice" =~ ^[0-9]{1,4}$ ]] && ((10#$choice > 0 && 10#$choice <= ${#ids[@]})); then
           menu_start_model "${ids[10#$choice-1]}" || echo 'Could not start; see the error above.'
         else
-          echo 'Choose a listed model number or action.'
+          echo 'Choose a listed model number or letter.'
         fi ;;
     esac
   done
@@ -360,16 +519,39 @@ download_guidance() {
 }
 
 remove_cmd() {
-  local id="${1:-}" file link backup
-  [ "$#" = 1 ] || fail 'usage: localvllm remove MODEL'
+  local id="" file link backup delete=0 yes=0 arg spec="" repo="" answer
+  for arg in "$@"; do
+    case "$arg" in
+      --delete-files) delete=1 ;;
+      --yes) yes=1 ;;
+      -*) fail 'usage: localvllm remove MODEL [--delete-files [--yes]]' ;;
+      *) [ -z "$id" ] || fail 'usage: localvllm remove MODEL [--delete-files [--yes]]'; id="$arg" ;;
+    esac
+  done
+  [ -n "$id" ] || fail 'usage: localvllm remove MODEL [--delete-files [--yes]]'
   file="$(localvllm_override_file_for_id "$OVERRIDES_DIR" "$id")" || file=""
   if [ -z "$file" ] || [ ! -f "$file" ]; then
     fail "No registration found for '$id'. Move manually managed folders outside the model library to stop discovering them."
   fi
-  [ "$(cat "$ACTIVE_MODEL_FILE" 2>/dev/null || true)" != "$id" ] || fail 'Select another direct-mode model before removing this one.'
+  [ "$delete" = 1 ] || [ "$(cat "$ACTIVE_MODEL_FILE" 2>/dev/null || true)" != "$id" ] || fail 'Select another direct-mode model before removing this one.'
   if service_is_active; then fail 'Stop this backend before removing a registration.'; fi
   link="$MODELS_DIR/$(localvllm_safe_id "$id")"
   if [ -e "$link" ] && [ ! -L "$link" ]; then fail 'Move this model folder outside the library first; its files were preserved.'; fi
+  if [ "$delete" = 1 ]; then
+    IFS=$'\037' read -r _ spec _ <<< "$(localvllm_override_meta "$file")"
+    [[ "$spec" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] && [ ! -e "$spec" ] ||
+      fail 'Only downloaded Hugging Face models can be deleted; your own folders are never touched.'
+    ! model_used_elsewhere "$spec" "$file" || fail "Another registration still uses $spec; remove it first."
+    repo="$(hf_cache_dir)/hub/models--${spec//\//--}"
+    [ -d "$repo" ] || fail "No downloaded files found for $spec."
+    echo "This permanently deletes $(disk_path_size "$repo") in $repo (all revisions)."
+    if [ "$yes" != 1 ]; then
+      [ -t 0 ] || fail 'add --yes to delete without a prompt'
+      printf 'Delete these files? [y/N]: '
+      read -r answer || return 1
+      case "$answer" in y|Y|yes) ;; *) echo 'Cancelled; nothing was removed.'; return 0 ;; esac
+    fi
+  fi
   backup="$(mktemp -d "$CONF_DIR/removed-model.XXXXXX")" || return 1
   cp -a "$file" "$backup/registration.conf" || return 1
   if [ -L "$link" ]; then
@@ -379,6 +561,15 @@ remove_cmd() {
     esac
   fi
   mv "$file" "$backup/original.conf" || return 1
-  echo "Removed registration: $id. Model weights and cache were preserved. Backup: $backup"
+  if [ "$delete" = 1 ]; then
+    rm -rf -- "$repo" || return 1
+    if [ "$(cat "$ACTIVE_MODEL_FILE" 2>/dev/null || true)" = "$id" ]; then
+      rm -f "$ACTIVE_MODEL_FILE"
+      echo 'No model is selected now.'
+    fi
+    echo "Removed $id and deleted its downloaded files. Registration backup: $backup"
+  else
+    echo "Removed registration: $id. Model weights and cache were preserved. Backup: $backup"
+  fi
   echo "Run localvllm --backend $LOCALVLLM_BACKEND reload before starting to refresh the launcher."
 }

@@ -10,6 +10,7 @@ Usage: localvllm [--backend vllm|omni] COMMAND
   models      List models
   add         Add a model: ORG/MODEL from Hugging Face, or a local folder
   use         Select the model to serve
+  chat        Talk to the running model in the terminal
   logs        Follow the server log
   doctor      Find problems; --chat also tests a chat reply
   backend     List, install or choose the engine: vllm, omni
@@ -43,6 +44,12 @@ Commands:
   logs [BACKEND|all]     Follow logs; --list lists files; --no-follow prints recent lines
   models [--json|--paths] List models, storage folders, and live/selected state
   use MODEL              Select the model for that backend
+  chat [MODEL] [-m TEXT] Chat with the running server; -m asks once
+  bench [MODEL]          Measure speed of the running model
+  disk                   Show space used by engines, models, cache and logs
+  search WORDS           Find models on Hugging Face
+  fit ORG/MODEL          Check GPU memory and disk before downloading
+  completion             Print the bash Tab-completion script
   load [MODEL]           Start/wake the service, optionally switching MODEL
   unload                 Sleep the model when sleep mode is enabled, else stop
   ui                     Print vLLM API docs and OpenAI endpoint URLs
@@ -62,6 +69,7 @@ Commands:
   add ORG/MODEL|PATH     Download a model, or register an existing folder without
                          copying it; --revision REF for a specific download
   remove MODEL           Remove a stopped backend model registration; preserve weights
+                         --delete-files also deletes a downloaded model
   mode [direct|swap]     Show/change this backend's serving mode
   help [--all|TOPIC]     Help: paths, models, modes, keys, logs, metrics, troubleshoot
 
@@ -176,7 +184,7 @@ For ARM64, ROCm and Fedora/RHEL, consult the platform guide before selecting whe
 https://github.com/hossbit/comai-linux-assistant-wiki/blob/main/Local-vLLM.md#platform-notes
 EOF
       ;;
-    add|use|switch|pull|remove|update|start|stop|restart|reload|status|autostart|doctor|check|load|unload|mode|version|rollback|uninstall|menu|setup|help)
+    add|use|switch|pull|remove|update|start|stop|restart|reload|status|autostart|doctor|check|load|unload|mode|chat|bench|disk|search|fit|completion|version|rollback|uninstall|menu|setup|help)
       command_usage "$topic"
       ;;
     *)
@@ -188,7 +196,7 @@ EOF
 }
 
 # Commands a user can type, for "did you mean" and `help COMMAND`.
-LOCALVLLM_COMMAND_NAMES="start stop restart reload status autostart doctor add remove models use load unload logs metrics ui suggest key backend update rollback version uninstall menu mode config help check pull setup switch"
+LOCALVLLM_COMMAND_NAMES="start stop restart reload status autostart doctor add remove models use load unload logs metrics ui suggest key backend update rollback version uninstall menu mode chat bench disk search fit completion config help check pull setup switch"
 
 # command_usage NAME: print the usage of one command; status 1 when NAME has
 # no page of its own here (logs, metrics, ui, suggest, key, backend, config
@@ -295,6 +303,58 @@ Usage: localvllm unload
 Put the model to sleep when sleep mode is on; otherwise stop the server.
 EOF
       ;;
+    chat)
+      cat <<'EOF'
+Usage: localvllm [--backend vllm|omni] chat [MODEL] [-m TEXT] [--think]
+
+Chat with the running server. It does not start it. With -m, print one reply
+and exit. A model's reasoning is hidden unless you pass --think.
+Inside the chat: /reset clears the conversation, /exit leaves.
+EOF
+      ;;
+    bench)
+      cat <<'EOF'
+Usage: localvllm bench [MODEL] [--type auto|chat|completion|embedding|reranking]
+                       [--runs 1..10] [--tokens 1..4096] [--prompt-file FILE] [--json]
+
+Measure the speed of the running model (default: the selected one). Same as
+'localvllm suggest --benchmark MODEL'.
+EOF
+      ;;
+    disk)
+      cat <<'EOF'
+Usage: localvllm disk
+
+Show the space used by engine environments, models, the download cache and
+logs, and the free space. Deletes nothing.
+EOF
+      ;;
+    search)
+      cat <<'EOF'
+Usage: localvllm search WORDS
+
+List the ten most downloaded Hugging Face models matching the words (GGUF
+repositories are left out). The words are sent to huggingface.co.
+EOF
+      ;;
+    fit)
+      cat <<'EOF'
+Usage: localvllm fit ORG/MODEL [--revision REF]
+
+Read the model's size from Hugging Face, without downloading it, and compare it
+with your GPU memory and free disk. 'add' runs this check first. The verdict is
+an estimate.
+EOF
+      ;;
+    completion)
+      cat <<'EOF'
+Usage: localvllm completion [bash]
+
+Print the Tab-completion script. To turn it on for your user:
+  mkdir -p ~/.local/share/bash-completion/completions
+  localvllm completion > ~/.local/share/bash-completion/completions/localvllm
+EOF
+      ;;
     add)
       cat <<'EOF'
 Usage: localvllm add ORG/MODEL [--revision REF]
@@ -313,10 +373,11 @@ EOF
       ;;
     remove)
       cat <<'EOF'
-Usage: localvllm remove MODEL
+Usage: localvllm remove MODEL [--delete-files [--yes]]
 
 Remove a model's registration while its server is stopped. The weights stay on
-disk.
+disk unless you pass --delete-files, which permanently deletes a downloaded
+Hugging Face model. Your own model folders are never deleted.
 EOF
       ;;
     mode)

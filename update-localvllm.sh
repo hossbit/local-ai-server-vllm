@@ -169,7 +169,7 @@ resolve_localvllm_source_dir() {
   LOCALVLLM_SOURCE_DIR="$TMP_DIR/localvllm-source"
 
   if have git; then
-    git clone --depth 1 --branch "${LOCALVLLM_REF:-main}" \
+    git -c advice.detachedHead=false clone --depth 1 --branch "${LOCALVLLM_REF:-main}" \
       "${LOCALVLLM_REPO_URL:-https://github.com/hossbit/local-ai-server-vllm.git}" \
       "$LOCALVLLM_SOURCE_DIR"
   else

@@ -8,7 +8,7 @@ LOCALVLLM_LATEST_API="${LOCALVLLM_LATEST_API:-https://api.github.com/repos/hossb
 # GitHub API cannot be reached (offline mirror, rate limit) the release this
 # script shipped with is used. Override LOCALVLLM_REF to test another tag/branch.
 LOCALVLLM_REF="${LOCALVLLM_REF:-latest}"
-LOCALVLLM_FALLBACK_REF="${LOCALVLLM_FALLBACK_REF:-v1.7.1}"
+LOCALVLLM_FALLBACK_REF="${LOCALVLLM_FALLBACK_REF:-v1.8.0}"
 
 log() {
   printf 'localvllm-install: %s\n' "$*"
@@ -126,7 +126,7 @@ log "Installing Local vLLM from ${LOCALVLLM_REPO_URL} (${LOCALVLLM_REF})"
 if have git; then
   clone_ref="${LOCALVLLM_REF#refs/heads/}"
   clone_ref="${clone_ref#refs/tags/}"
-  git clone --depth 1 --branch "$clone_ref" "$LOCALVLLM_REPO_URL" "$source_dir"
+  git -c advice.detachedHead=false clone --depth 1 --branch "$clone_ref" "$LOCALVLLM_REPO_URL" "$source_dir"
 else
   ensure_tar
   archive_file="$tmp_dir/localvllm.tar.gz"

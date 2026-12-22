@@ -615,6 +615,7 @@ echo "  localvllm --backend omni use org/omni-model"
 echo "  localvllm start vllm"
 echo "  localvllm start omni"
 echo "  localvllm status all"
+echo "  localvllm chat                      (talk to the running model)"
 echo
 echo "Start a backend at boot and keep it running after logout:"
 echo "  localvllm autostart on vllm"
